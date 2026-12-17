@@ -46,6 +46,15 @@ TENANT_DOMAINS = [d.strip().lower() for d in env("TENANT_DOMAINS", "agents.nhtec
 DISPATCHER_TIMEOUT = int(env("DISPATCHER_TIMEOUT", "180"))
 SEND_REPLY = env("SEND_REPLY", "true").lower() == "true"
 DEBUG_TOKEN = env("DEBUG_TOKEN")                              # optional: enables POST /debug/simulate
+# When the Dispatcher finds no agent (its reply matches one of these phrases, or is empty),
+# the customer gets DEFAULT_REPLY instead of the Dispatcher's internal message.
+NO_AGENT_PATTERNS = [p.strip().lower() for p in
+                     env("NO_AGENT_PATTERNS", "no suitable agent,no agent available,no matching agent").split(",")
+                     if p.strip()]
+DEFAULT_REPLY = env("DEFAULT_REPLY", (
+    "Thank you for writing to us. We have received your email and shared it with our team. "
+    "Someone from the right team will get back to you shortly.\n\nRegards,\nNHTech Team"
+)).replace("\\n", "\n")
 
 app = FastAPI(title="Hello Agent domain gateway")
 
@@ -59,7 +68,7 @@ CREATE TABLE IF NOT EXISTS inbound_email_events (
     from_email    TEXT,
     to_email      TEXT,
     subject       TEXT,
-    status        TEXT NOT NULL DEFAULT 'RECEIVED',   -- RECEIVED / PROCESSING / REPLIED / NO_REPLY / FAILED
+    status        TEXT NOT NULL DEFAULT 'RECEIVED',   -- RECEIVED / PROCESSING / REPLIED / DEFAULT_REPLY / NO_REPLY / FAILED
     agent_reply   TEXT,
     dispatcher_raw TEXT,
     error         TEXT,
@@ -218,6 +227,12 @@ def extract_reply(run_json) -> str:
     return text.strip()
 
 
+def is_no_agent(reply: str) -> bool:
+    """True if the Dispatcher could not pick an agent (empty reply or its 'no suitable agent' message)."""
+    text = (reply or "").strip().lower()
+    return not text or any(p in text for p in NO_AGENT_PATTERNS)
+
+
 def send_reply(email: dict, reply_text: str):
     subject = email["subject"] or "(no subject)"
     if not subject.lower().startswith("re:"):
@@ -255,13 +270,18 @@ def process_email(email_id: str, recipient: str, fallback: dict):
         }
         log.info("dispatching %s from %s to %s: %s", email_id, email["sender_email"], recipient, email["subject"])
         reply, raw = call_dispatcher(email)
-        if reply and SEND_REPLY:
+        status = "REPLIED"
+        if is_no_agent(reply):
+            log.info("no agent matched for %s (dispatcher said: %r) - sending the default reply",
+                     email_id, (reply or "")[:200])
+            reply, status = DEFAULT_REPLY, "DEFAULT_REPLY"
+        if SEND_REPLY:
             send_reply(email, reply)
-            update_event(email_id, status="REPLIED", agent_reply=reply, dispatcher_raw=raw)
-            log.info("replied to %s", email["sender_email"])
+            update_event(email_id, status=status, agent_reply=reply, dispatcher_raw=raw)
+            log.info("replied to %s (%s)", email["sender_email"], status)
         else:
             update_event(email_id, status="NO_REPLY", agent_reply=reply, dispatcher_raw=raw)
-            log.info("no reply sent for %s (empty reply or SEND_REPLY=false)", email_id)
+            log.info("no reply sent for %s (SEND_REPLY=false)", email_id)
     except Exception as exc:  # noqa: BLE001
         log.exception("processing %s failed", email_id)
         update_event(email_id, status="FAILED", error=str(exc)[:2000])
