@@ -10,6 +10,11 @@ What it does for every incoming email:
   4. Answers Resend at once (200) and does the slow work in the background:
      fetch the full email (body) from Resend -> call the Dispatcher -> send the agent's reply from the same
      address the customer wrote to, in the same thread (In-Reply-To / References).
+  5. Thread history: a follow-up email in the same thread is sent to the agent together with the earlier
+     messages of that thread (customer + agent replies), so the agent has the context.
+  6. Attachments: PDF / text attachments are downloaded from Resend and their text is added to the email.
+  7. Specialist addresses: sales@ / support@ / finance@ go straight to that agent (no LLM routing);
+     info@ and any other address go through the Dispatcher.
 
 All keys come from environment variables (see .env.example). Nothing secret is in this file.
 """
@@ -51,6 +56,14 @@ DEBUG_TOKEN = env("DEBUG_TOKEN")                              # optional: enable
 NO_AGENT_PATTERNS = [p.strip().lower() for p in
                      env("NO_AGENT_PATTERNS", "no suitable agent,no agent available,no matching agent").split(",")
                      if p.strip()]
+# local part of the address -> agent_id in agent_registry (sent straight to that agent, no Dispatcher)
+ADDRESS_ROUTES = {k.strip().lower(): v.strip() for k, v in
+                  (pair.split("=", 1) for pair in env(
+                      "ADDRESS_ROUTES", "sales=sales-agent,support=customer-support-agent,finance=finance-agent"
+                  ).split(",") if "=" in pair)}
+HISTORY_MESSAGES = int(env("HISTORY_MESSAGES", "5"))          # earlier emails of the thread given to the agent
+MAX_ATTACHMENT_MB = float(env("MAX_ATTACHMENT_MB", "10"))
+MAX_ATTACHMENT_CHARS = int(env("MAX_ATTACHMENT_CHARS", "8000"))  # text kept per attachment
 DEFAULT_REPLY = env("DEFAULT_REPLY", (
     "Thank you for writing to us. We have received your email and shared it with our team. "
     "Someone from the right team will get back to you shortly.\n\nRegards,\nNHTech Team"
@@ -75,7 +88,24 @@ CREATE TABLE IF NOT EXISTS inbound_email_events (
     received_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS thread_key    TEXT;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS message_id    TEXT;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS customer_body TEXT;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS attachments   TEXT;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS routed_to     TEXT;
+CREATE INDEX IF NOT EXISTS inbound_email_events_thread ON inbound_email_events (thread_key, received_at);
 """
+_table_ready = False
+
+
+def ensure_table():
+    """Creates / upgrades the table once per process (startup events are not reliable on every FastAPI version)."""
+    global _table_ready
+    if _table_ready or not DATABASE_URL:
+        return
+    with db() as conn:
+        conn.execute(DDL)
+    _table_ready = True
 
 
 def db():
@@ -87,14 +117,14 @@ def create_table():
     if not DATABASE_URL:
         log.warning("DATABASE_URL is not set - idempotency and logging are disabled")
         return
-    with db() as conn:
-        conn.execute(DDL)
+    ensure_table()
 
 
 def claim_email(email_id: str, domain: str, sender: str, to: str, subject: str) -> bool:
     """True if this email_id is new (we own it now); False if it was already received (Resend retry)."""
     if not DATABASE_URL:
         return True
+    ensure_table()
     with db() as conn:
         cur = conn.execute(
             "INSERT INTO inbound_email_events (email_id, tenant_domain, from_email, to_email, subject) "
@@ -188,7 +218,7 @@ def call_dispatcher(email: dict) -> tuple[str, str]:
         "input_value": json.dumps(payload, ensure_ascii=False),
         "input_type": "chat",
         "output_type": "chat",
-        "session_id": email["email_id"],
+        "session_id": email.get("thread_key") or email["email_id"],
     }
     r = requests.post(DISPATCHER_RUN_URL, json=body, timeout=DISPATCHER_TIMEOUT,
                       headers={"x-api-key": OTTOM8_API_KEY, "Content-Type": "application/json"})
@@ -227,6 +257,167 @@ def extract_reply(run_json) -> str:
     return text.strip()
 
 
+# ---------------------------------------------------------------- thread history
+
+def header(headers, name: str) -> str:
+    """Case-insensitive header value from Resend's headers (dict or list of {name, value})."""
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() == name:
+                return str(v or "")
+    elif isinstance(headers, list):
+        for h in headers:
+            if isinstance(h, dict) and str(h.get("name", "")).lower() == name:
+                return str(h.get("value") or "")
+    return ""
+
+
+def thread_key_for(full: dict, message_id: str) -> str:
+    """The Message-ID of the first email of the thread: first id in References, else In-Reply-To, else own id."""
+    refs = re.findall(r"<[^>]+>", header(full.get("headers"), "references"))
+    if refs:
+        return refs[0]
+    reply_to = re.findall(r"<[^>]+>", header(full.get("headers"), "in-reply-to"))
+    if reply_to:
+        return thread_root(reply_to[0])
+    return message_id
+
+
+def thread_root(message_id: str) -> str:
+    """If we already know this message, use its thread; else the message itself starts the thread."""
+    if DATABASE_URL and message_id:
+        with db() as conn:
+            row = conn.execute("SELECT thread_key FROM inbound_email_events WHERE message_id = %s LIMIT 1",
+                               (message_id,)).fetchone()
+        if row and row[0]:
+            return row[0]
+    return message_id
+
+
+def norm_subject(subject: str) -> str:
+    return re.sub(r"^\s*((re|fwd?|fw)\s*:\s*)+", "", subject or "", flags=re.IGNORECASE).strip().lower()
+
+
+def thread_by_subject(sender: str, subject: str, email_id: str) -> str:
+    """Fallback when the email has no References headers: same sender + same subject (without Re:) in 14 days."""
+    if not DATABASE_URL or not norm_subject(subject):
+        return ""
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT thread_key, subject FROM inbound_email_events WHERE from_email = %s AND email_id <> %s "
+            "AND thread_key IS NOT NULL AND received_at > now() - interval '14 days' ORDER BY received_at DESC",
+            (sender, email_id)).fetchall()
+    for key, subj in rows:
+        if norm_subject(subj) == norm_subject(subject):
+            return key
+    return ""
+
+
+def thread_history(thread_key: str, email_id: str) -> list:
+    """[(customer_body, agent_reply), ...] of the earlier emails of this thread, oldest first."""
+    if not DATABASE_URL or not thread_key:
+        return []
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT customer_body, agent_reply FROM inbound_email_events WHERE thread_key = %s AND email_id <> %s "
+            "AND status IN ('REPLIED', 'DEFAULT_REPLY') ORDER BY received_at DESC LIMIT %s",
+            (thread_key, email_id, HISTORY_MESSAGES)).fetchall()
+    return list(reversed(rows))
+
+
+# ---------------------------------------------------------------- attachments
+
+def read_attachments(email_id: str) -> tuple[str, list]:
+    """Text of the PDF / text attachments of a received email, and a short list for the log.
+    Images and other files are listed by name only (not read)."""
+    if not RESEND_API_KEY:
+        return "", []
+    r = requests.get(f"{RESEND_API}/emails/receiving/{email_id}/attachments",
+                     headers={"Authorization": f"Bearer {RESEND_API_KEY}"}, timeout=30)
+    if r.status_code >= 300:
+        return "", [f"could not list attachments: HTTP {r.status_code}"]
+    items = r.json().get("data") or []
+    parts, notes = [], []
+    for att in items[:5]:
+        name = att.get("filename") or "attachment"
+        ctype = (att.get("content_type") or "").lower()
+        size = int(att.get("size") or 0)
+        if (att.get("content_disposition") or "") == "inline" and ctype.startswith("image/"):
+            continue                                            # logos / signatures inside the email body
+        if size and size > MAX_ATTACHMENT_MB * 1024 * 1024:
+            notes.append(f"{name}: skipped, larger than {MAX_ATTACHMENT_MB:g} MB")
+            parts.append(f"--- Attachment: {name} (not read: file too large) ---")
+            continue
+        is_pdf = ctype == "application/pdf" or name.lower().endswith(".pdf")
+        is_text = ctype.startswith("text/") or name.lower().endswith((".txt", ".csv", ".md", ".json"))
+        if not (is_pdf or is_text) or not att.get("download_url"):
+            notes.append(f"{name}: not read ({ctype or 'unknown type'})")
+            parts.append(f"--- Attachment: {name} (not read: {ctype or 'unsupported type'}) ---")
+            continue
+        try:
+            data = requests.get(att["download_url"], timeout=60).content
+            if is_pdf:
+                import io
+                from pypdf import PdfReader
+                reader = PdfReader(io.BytesIO(data))
+                text = "\n".join((pg.extract_text() or "") for pg in reader.pages[:20]).strip()
+                label = f"PDF, {len(reader.pages)} pages"
+                if not text:
+                    text = "(no text layer - scanned PDF, not read)"
+            else:
+                text, label = data.decode("utf-8", errors="ignore").strip(), "text"
+            parts.append(f"--- Attachment: {name} ({label}) ---\n{text[:MAX_ATTACHMENT_CHARS]}")
+            notes.append(f"{name}: read ({label}, {len(text)} chars)")
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"{name}: failed ({str(exc)[:100]})")
+            parts.append(f"--- Attachment: {name} (could not be read) ---")
+    return "\n\n".join(parts), notes
+
+
+def compose_body(body: str, history: list, attachments_text: str) -> str:
+    """What the agent sees: earlier messages of the thread, the new message, then attachment text."""
+    out = []
+    if history:
+        out.append("Earlier messages in this email thread (oldest first):")
+        for customer, agent in history:
+            out.append(f"Customer: {(customer or '').strip()[:2000]}")
+            out.append(f"Our reply: {(agent or '').strip()[:2000]}")
+        out.append("")
+        out.append("New message from the customer:")
+    out.append(body)
+    if attachments_text:
+        out.append("")
+        out.append("Attachments:")
+        out.append(attachments_text)
+    return "\n".join(out).strip()
+
+
+# ---------------------------------------------------------------- direct routing (sales@ / support@ / finance@)
+
+def direct_agent(recipient: str):
+    """(agent_id, a2a_endpoint) if the address is a specialist address in ADDRESS_ROUTES, else None."""
+    agent_id = ADDRESS_ROUTES.get(recipient.split("@")[0])
+    if not agent_id or not DATABASE_URL:
+        return None
+    with db() as conn:
+        row = conn.execute("SELECT agent_id, a2a_endpoint FROM agent_registry WHERE agent_id = %s AND is_active",
+                           (agent_id,)).fetchone()
+    return (row[0], row[1]) if row else None
+
+
+def call_agent(endpoint: str, email: dict) -> tuple[str, str]:
+    """Calls one agent flow directly with the email as a chat message."""
+    text = (f"From: {email['sender_email']}\nTo: {email['recipient_email']}\nSubject: {email['subject']}\n\n"
+            f"{email['email_body']}")
+    body = {"input_value": text, "input_type": "chat", "output_type": "chat",
+            "session_id": email.get("thread_key") or email["email_id"]}
+    r = requests.post(endpoint, json=body, timeout=DISPATCHER_TIMEOUT,
+                      headers={"x-api-key": OTTOM8_API_KEY, "Content-Type": "application/json"})
+    if r.status_code >= 300:
+        raise RuntimeError(f"Agent HTTP {r.status_code}: {r.text[:500]}")
+    return extract_reply(r.json()), r.text[:20000]
+
+
 def is_no_agent(reply: str) -> bool:
     """True if the Dispatcher could not pick an agent (empty reply or its 'no suitable agent' message)."""
     text = (reply or "").strip().lower()
@@ -260,16 +451,44 @@ def process_email(email_id: str, recipient: str, fallback: dict):
         update_event(email_id, status="PROCESSING")
         full = resend_get_email(email_id) if RESEND_API_KEY else {}
         text = full.get("text") or html_to_text(full.get("html") or "") or fallback.get("text", "")
+        sender = address(full.get("from") or fallback.get("from"))
+        subject = full.get("subject") or fallback.get("subject") or ""
+        message_id = full.get("message_id") or fallback.get("message_id") or ""
+        body = strip_quoted(text)[:20000]
+
+        # thread: References header first, else same sender + subject
+        thread_key = thread_key_for(full, message_id) if (message_id or full.get("headers")) else ""
+        if (not thread_key or thread_key == message_id) and norm_subject(subject) != (subject or "").strip().lower():
+            # a reply ("Re: ...") without References headers: find the thread by sender + subject
+            thread_key = thread_by_subject(sender, subject, email_id) or thread_key
+        thread_key = thread_key or email_id
+        history = thread_history(thread_key, email_id)
+
+        attachments_text, attachment_notes = (read_attachments(email_id) if (fallback.get("attachments")
+                                              or full.get("attachments")) else ("", []))
+        update_event(email_id, thread_key=thread_key, message_id=message_id, customer_body=body,
+                     attachments="; ".join(attachment_notes) or None)
+
         email = {
             "email_id": email_id,
-            "sender_email": address(full.get("from") or fallback.get("from")),
+            "thread_key": thread_key,
+            "sender_email": sender,
             "recipient_email": recipient,
-            "subject": full.get("subject") or fallback.get("subject") or "",
-            "email_body": strip_quoted(text)[:20000],
-            "message_id": full.get("message_id") or fallback.get("message_id") or "",
+            "subject": subject,
+            "email_body": compose_body(body, history, attachments_text)[:40000],
+            "message_id": message_id,
         }
-        log.info("dispatching %s from %s to %s: %s", email_id, email["sender_email"], recipient, email["subject"])
-        reply, raw = call_dispatcher(email)
+        direct = direct_agent(recipient)
+        if direct:
+            log.info("direct %s from %s to %s -> %s (history %d, attachments %s)", email_id, sender, recipient,
+                     direct[0], len(history), attachment_notes or "none")
+            reply, raw = call_agent(direct[1], email)
+            update_event(email_id, routed_to=direct[0])
+        else:
+            log.info("dispatching %s from %s to %s: %s (history %d, attachments %s)", email_id, sender, recipient,
+                     subject, len(history), attachment_notes or "none")
+            reply, raw = call_dispatcher(email)
+            update_event(email_id, routed_to="dispatcher")
         status = "REPLIED"
         if is_no_agent(reply):
             log.info("no agent matched for %s (dispatcher said: %r) - sending the default reply",
@@ -372,7 +591,9 @@ def events(x_debug_token: str = Header("")):
         raise HTTPException(status_code=404)
     with db() as conn:
         rows = conn.execute(
-            "SELECT email_id, from_email, to_email, subject, status, left(agent_reply, 500), error, received_at "
+            "SELECT email_id, from_email, to_email, subject, status, routed_to, thread_key, attachments, "
+            "left(agent_reply, 500), error, received_at "
             "FROM inbound_email_events ORDER BY received_at DESC LIMIT 20").fetchall()
-    keys = ["email_id", "from", "to", "subject", "status", "agent_reply", "error", "received_at"]
+    keys = ["email_id", "from", "to", "subject", "status", "routed_to", "thread_key", "attachments",
+            "agent_reply", "error", "received_at"]
     return [dict(zip(keys, map(str, r))) for r in rows]
