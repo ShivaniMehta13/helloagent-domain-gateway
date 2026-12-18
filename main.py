@@ -200,10 +200,20 @@ def html_to_text(html: str) -> str:
 
 
 def strip_quoted(text: str) -> str:
-    """Drops the quoted earlier thread ('On ... wrote:' and '>' lines) so the agent sees only the new message."""
+    """Drops the quoted earlier thread so the agent / customer sees only the new message.
+    Handles Gmail's 'On <date> <name> wrote:' even when it is wrapped over 2-3 lines, Outlook's
+    '-----Original Message-----' / 'From: ... Sent: ...' block, and '>' quoted lines."""
+    lines = (text or "").splitlines()
     out = []
-    for line in (text or "").splitlines():
-        if re.match(r"^\s*On .+wrote:\s*$", line) or line.strip().startswith("-----Original Message"):
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("-----Original Message") or re.match(r"^_{5,}$", stripped):
+            break
+        if re.match(r"^On\b.{0,200}", stripped):
+            window = " ".join(x.strip() for x in lines[i:i + 3])
+            if re.match(r"^On\b.{0,300}?wrote:", window):
+                break
+        if re.match(r"^From:\s", stripped) and any(re.match(r"^(Sent|Date):\s", x.strip()) for x in lines[i + 1:i + 4]):
             break
         if not line.lstrip().startswith(">"):
             out.append(line)
