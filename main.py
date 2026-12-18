@@ -15,6 +15,10 @@ What it does for every incoming email:
   6. Attachments: PDF / text attachments are downloaded from Resend and their text is added to the email.
   7. Specialist addresses: sales@ / support@ / finance@ go straight to that agent (no LLM routing);
      info@ and any other address go through the Dispatcher.
+  8. The reply comes from the address of the agent that answered (finance@ for the Finance agent, ...).
+  9. Human in the loop: when no agent matches, the customer gets an acknowledgement and the email is escalated
+     to HITL_EMAILS from escalations@. The reviewer's reply to that escalation email is sent to the customer in
+     the original thread.
 
 All keys come from environment variables (see .env.example). Nothing secret is in this file.
 """
@@ -61,6 +65,11 @@ ADDRESS_ROUTES = {k.strip().lower(): v.strip() for k, v in
                   (pair.split("=", 1) for pair in env(
                       "ADDRESS_ROUTES", "sales=sales-agent,support=customer-support-agent,finance=finance-agent"
                   ).split(",") if "=" in pair)}
+# agent_id -> local part, for the reply's From address (finance-agent -> finance@<domain>)
+AGENT_ADDRESSES = {agent: local for local, agent in ADDRESS_ROUTES.items()}
+# Human in the loop: who reviews emails no agent can handle, and the address escalations are sent from
+HITL_EMAILS = [e.strip().lower() for e in env("HITL_EMAILS").split(",") if e.strip()]
+ESCALATION_LOCAL = env("ESCALATION_LOCAL", "escalations").lower()
 HISTORY_MESSAGES = int(env("HISTORY_MESSAGES", "5"))          # earlier emails of the thread given to the agent
 MAX_ATTACHMENT_MB = float(env("MAX_ATTACHMENT_MB", "10"))
 MAX_ATTACHMENT_CHARS = int(env("MAX_ATTACHMENT_CHARS", "8000"))  # text kept per attachment
@@ -93,6 +102,9 @@ ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS message_id    TEXT;
 ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS customer_body TEXT;
 ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS attachments   TEXT;
 ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS routed_to     TEXT;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS replied_from  TEXT;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS escalated_to  TEXT;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS human_reply   TEXT;
 CREATE INDEX IF NOT EXISTS inbound_email_events_thread ON inbound_email_events (thread_key, received_at);
 """
 _table_ready = False
@@ -320,7 +332,7 @@ def thread_history(thread_key: str, email_id: str) -> list:
     with db() as conn:
         rows = conn.execute(
             "SELECT customer_body, agent_reply FROM inbound_email_events WHERE thread_key = %s AND email_id <> %s "
-            "AND status IN ('REPLIED', 'DEFAULT_REPLY') ORDER BY received_at DESC LIMIT %s",
+            "AND status IN ('REPLIED', 'DEFAULT_REPLY', 'ESCALATED', 'HUMAN_REPLIED') ORDER BY received_at DESC LIMIT %s",
             (thread_key, email_id, HISTORY_MESSAGES)).fetchall()
     return list(reversed(rows))
 
@@ -418,13 +430,97 @@ def call_agent(endpoint: str, email: dict) -> tuple[str, str]:
     return extract_reply(r.json()), r.text[:20000]
 
 
+def detect_agent(raw: str) -> str:
+    """agent_id the Dispatcher used: an "agent_id" field in its output, else the one registered agent_id
+    that appears in its response. '' if it cannot be told."""
+    m = re.search(r'\\?"(?:agent_id|selected_agent|routed_to)\\?"\s*:\s*\\?"([\w.-]+)', raw or "")
+    if m:
+        return m.group(1)
+    if not DATABASE_URL or not raw:
+        return ""
+    with db() as conn:
+        ids = [r[0] for r in conn.execute("SELECT agent_id FROM agent_registry").fetchall()]
+    found = [a for a in ids if a in raw]
+    return found[0] if len(found) == 1 else ""
+
+
+def reply_from(recipient: str, agent_id: str) -> str:
+    """'Finance Team <finance@agents.nhtech.link>' for a known agent, else the address the customer wrote to."""
+    domain = recipient.split("@")[-1]
+    local = AGENT_ADDRESSES.get(agent_id or "")
+    if local:
+        return f"{local.capitalize()} Team <{local}@{domain}>"
+    return f"Hello Agent <{recipient}>"
+
+
+# ---------------------------------------------------------------- human in the loop
+
+def escalation_token(email_id: str) -> str:
+    return "HA-" + re.sub(r"[^0-9a-zA-Z]", "", email_id)[:10]
+
+
+def escalate(email: dict, reason: str) -> str:
+    """Emails the reviewer(s) the customer's email; their reply to it goes back to the customer."""
+    if not HITL_EMAILS or not RESEND_API_KEY:
+        return ""
+    domain = email["recipient_email"].split("@")[-1]
+    token = escalation_token(email["email_id"])
+    text = (f"An email could not be handled by any agent and needs a human reply.\n"
+            f"Reason: {reason}\n\n"
+            f"Reply to THIS email with the answer for the customer. Your reply text (above the quoted part) will be "
+            f"sent to the customer from {email['recipient_email']} in their original thread.\n\n"
+            f"---------------- Customer email ----------------\n"
+            f"From: {email['sender_email']}\nTo: {email['recipient_email']}\nSubject: {email['subject']}\n\n"
+            f"{email['email_body']}\n")
+    body = {"from": f"Hello Agent Escalations <{ESCALATION_LOCAL}@{domain}>", "to": HITL_EMAILS,
+            "subject": f"[{token}] Needs reply: {email['subject'] or '(no subject)'}", "text": text,
+            "reply_to": f"{ESCALATION_LOCAL}@{domain}"}
+    r = requests.post(f"{RESEND_API}/emails", json=body, timeout=30,
+                      headers={"Authorization": f"Bearer {RESEND_API_KEY}"})
+    if r.status_code >= 300:
+        raise RuntimeError(f"Escalation email HTTP {r.status_code}: {r.text[:300]}")
+    return ", ".join(HITL_EMAILS)
+
+
+def handle_human_reply(email_id: str, sender: str, subject: str, body: str):
+    """A reviewer answered an escalation: send their text to the customer in the original thread."""
+    if sender not in HITL_EMAILS:
+        update_event(email_id, status="IGNORED", error=f"{sender} is not in HITL_EMAILS")
+        log.info("ignored email to escalations from %s (not a reviewer)", sender)
+        return
+    m = re.search(r"\[HA-([0-9a-zA-Z]+)\]", subject or "")
+    if not m or not DATABASE_URL:
+        update_event(email_id, status="FAILED", error="escalation token [HA-...] not found in the subject")
+        return
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT email_id, from_email, to_email, subject, message_id, thread_key FROM inbound_email_events "
+            "WHERE replace(email_id, '-', '') LIKE %s AND status IN ('ESCALATED', 'DEFAULT_REPLY') "
+            "ORDER BY received_at DESC LIMIT 1", (m.group(1) + "%",)).fetchall()
+    if not rows:
+        update_event(email_id, status="FAILED", error=f"no escalated email for {m.group(0)}")
+        return
+    orig_id, customer, to_addr, orig_subject, orig_mid, thread_key = rows[0]
+    answer = body.strip()
+    if not answer:
+        update_event(email_id, status="FAILED", error="empty reviewer reply")
+        return
+    send_reply({"subject": orig_subject, "message_id": orig_mid, "sender_email": customer,
+                "recipient_email": to_addr}, answer, from_addr=f"NHTech Team <{to_addr}>")
+    # the human answer becomes part of the customer's thread history
+    update_event(orig_id, status="HUMAN_REPLIED", human_reply=answer, agent_reply=answer)
+    update_event(email_id, status="REVIEWER_REPLY", routed_to="human", thread_key=thread_key,
+                 replied_from=to_addr)
+    log.info("sent the reviewer's reply for %s to %s", orig_id, customer)
+
+
 def is_no_agent(reply: str) -> bool:
     """True if the Dispatcher could not pick an agent (empty reply or its 'no suitable agent' message)."""
     text = (reply or "").strip().lower()
     return not text or any(p in text for p in NO_AGENT_PATTERNS)
 
 
-def send_reply(email: dict, reply_text: str):
+def send_reply(email: dict, reply_text: str, from_addr: str = ""):
     subject = email["subject"] or "(no subject)"
     if not subject.lower().startswith("re:"):
         subject = "Re: " + subject
@@ -432,7 +528,7 @@ def send_reply(email: dict, reply_text: str):
     if email.get("message_id"):
         headers = {"In-Reply-To": email["message_id"], "References": email["message_id"]}
     body = {
-        "from": f"Hello Agent <{email['recipient_email']}>",      # reply from the address the customer wrote to
+        "from": from_addr or f"Hello Agent <{email['recipient_email']}>",
         "to": [email["sender_email"]],
         "subject": subject,
         "text": reply_text,
@@ -455,6 +551,10 @@ def process_email(email_id: str, recipient: str, fallback: dict):
         subject = full.get("subject") or fallback.get("subject") or ""
         message_id = full.get("message_id") or fallback.get("message_id") or ""
         body = strip_quoted(text)[:20000]
+
+        if recipient.split("@")[0] == ESCALATION_LOCAL:          # a reviewer answering an escalation
+            handle_human_reply(email_id, sender, subject, body)
+            return
 
         # thread: References header first, else same sender + subject
         thread_key = thread_key_for(full, message_id) if (message_id or full.get("headers")) else ""
@@ -483,21 +583,29 @@ def process_email(email_id: str, recipient: str, fallback: dict):
             log.info("direct %s from %s to %s -> %s (history %d, attachments %s)", email_id, sender, recipient,
                      direct[0], len(history), attachment_notes or "none")
             reply, raw = call_agent(direct[1], email)
-            update_event(email_id, routed_to=direct[0])
+            agent_id = direct[0]
+            update_event(email_id, routed_to=agent_id)
         else:
             log.info("dispatching %s from %s to %s: %s (history %d, attachments %s)", email_id, sender, recipient,
                      subject, len(history), attachment_notes or "none")
             reply, raw = call_dispatcher(email)
-            update_event(email_id, routed_to="dispatcher")
-        status = "REPLIED"
+            agent_id = detect_agent(raw)
+            update_event(email_id, routed_to=f"dispatcher:{agent_id or 'unknown'}")
+        status, escalated = "REPLIED", ""
         if is_no_agent(reply):
-            log.info("no agent matched for %s (dispatcher said: %r) - sending the default reply",
+            log.info("no agent matched for %s (dispatcher said: %r) - default reply + escalation",
                      email_id, (reply or "")[:200])
-            reply, status = DEFAULT_REPLY, "DEFAULT_REPLY"
+            reply, status, agent_id = DEFAULT_REPLY, "DEFAULT_REPLY", ""
+            escalated = escalate(email, "No suitable agent found by the Dispatcher")
+            if escalated:
+                status = "ESCALATED"
         if SEND_REPLY:
-            send_reply(email, reply)
-            update_event(email_id, status=status, agent_reply=reply, dispatcher_raw=raw)
-            log.info("replied to %s (%s)", email["sender_email"], status)
+            sender_addr = reply_from(recipient, agent_id)
+            send_reply(email, reply, from_addr=sender_addr)
+            update_event(email_id, status=status, agent_reply=reply, dispatcher_raw=raw,
+                         replied_from=sender_addr, escalated_to=escalated or None)
+            log.info("replied to %s from %s (%s%s)", email["sender_email"], sender_addr, status,
+                     f", escalated to {escalated}" if escalated else "")
         else:
             update_event(email_id, status="NO_REPLY", agent_reply=reply, dispatcher_raw=raw)
             log.info("no reply sent for %s (SEND_REPLY=false)", email_id)
