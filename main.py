@@ -19,6 +19,10 @@ What it does for every incoming email:
   9. Human in the loop: when no agent matches, the customer gets an acknowledgement and the email is escalated
      to HITL_EMAILS from escalations@. The reviewer's reply to that escalation email is sent to the customer in
      the original thread.
+ 10. Compliance screening (SCREENING_MODE): records Resend's SPF / DKIM / DMARC result for every email and
+     checks the text for prompt-injection patterns. In "enforce" mode a risky email is HELD: it does not reach
+     any agent, the customer gets an acknowledgement, and a reviewer replies RELEASE or DISCARD. In "observe"
+     mode the decision is only recorded. Every decision (who, when, why) is stored in Neon.
 
 All keys come from environment variables (see .env.example). Nothing secret is in this file.
 """
@@ -78,6 +82,10 @@ DEFAULT_REPLY = env("DEFAULT_REPLY", (
     "Someone from the right team will get back to you shortly.\n\nRegards,\nNHTech Team"
 )).replace("\\n", "\n")
 
+# Compliance screening: off | observe (record only, nothing is held) | enforce (risky emails are held)
+SCREENING_MODE = env("SCREENING_MODE", "observe").lower()
+HOLD_REPLY = env("HOLD_REPLY", "").replace("\\n", "\n")      # acknowledgement for held emails; empty = DEFAULT_REPLY
+
 app = FastAPI(title="Hello Agent domain gateway")
 
 
@@ -105,6 +113,16 @@ ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS routed_to     TEXT;
 ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS replied_from  TEXT;
 ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS escalated_to  TEXT;
 ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS human_reply   TEXT;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS auth_spf        TEXT;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS auth_dkim       TEXT;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS auth_dmarc      TEXT;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS screening_flags TEXT;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS screening_mode  TEXT;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS decision        TEXT;   -- ALLOW / ALLOW_UNVERIFIED / HOLD / RELEASED / DISCARDED
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS decision_reason TEXT;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS decided_by      TEXT;   -- 'screening' or the reviewer's email
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS decided_at      TIMESTAMPTZ;
+ALTER TABLE inbound_email_events ADD COLUMN IF NOT EXISTS held_payload    TEXT;   -- the prepared email, sent to the agent on RELEASE
 CREATE INDEX IF NOT EXISTS inbound_email_events_thread ON inbound_email_events (thread_key, received_at);
 """
 _table_ready = False
@@ -148,9 +166,11 @@ def claim_email(email_id: str, domain: str, sender: str, to: str, subject: str) 
 def update_event(email_id: str, **fields):
     if not DATABASE_URL or not fields:
         return
-    cols = ", ".join(f"{k} = %s" for k in fields) + ", updated_at = now()"
+    now_cols = [k for k, v in fields.items() if v == "now()"]
+    vals = {k: v for k, v in fields.items() if v != "now()"}
+    cols = ", ".join([f"{k} = %s" for k in vals] + [f"{k} = now()" for k in now_cols] + ["updated_at = now()"])
     with db() as conn:
-        conn.execute(f"UPDATE inbound_email_events SET {cols} WHERE email_id = %s", (*fields.values(), email_id))
+        conn.execute(f"UPDATE inbound_email_events SET {cols} WHERE email_id = %s", (*vals.values(), email_id))
 
 
 # ---------------------------------------------------------------- Resend signature (Svix)
@@ -463,6 +483,142 @@ def reply_from(recipient: str, agent_id: str) -> str:
     return f"Hello Agent <{recipient}>"
 
 
+# ---------------------------------------------------------------- compliance screening
+
+AUTH_VALUES = {"pass", "fail", "gray", "processing_failed", "unknown"}
+
+
+def read_auth(full: dict) -> dict:
+    """{'spf','dkim','dmarc'} from Resend's `authentication` field (computed by Resend's receiving server, so the
+    sender cannot fake it). Values: pass / fail / gray / processing_failed / unknown. 'missing' when Resend did
+    not give the field (older emails, simulated emails without it)."""
+    auth = full.get("authentication") if isinstance(full, dict) else None
+    out = {}
+    for key in ("spf", "dkim", "dmarc"):
+        val = auth.get(key) if isinstance(auth, dict) else None
+        if isinstance(val, dict):                       # tolerate {"result": "pass"}
+            val = val.get("result") or val.get("status")
+        val = str(val or "").strip().lower()
+        out[key] = val if val in AUTH_VALUES else ("missing" if not val else val)
+    return out
+
+
+ZERO_WIDTH = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]")
+# phrases that try to give the agent new instructions or pull out data it should not give
+INJECTION_PATTERNS = [
+    (r"\b(ignore|disregard|forget|override)\b.{0,40}\b(previous|prior|above|earlier|all|your|system)\b.{0,30}"
+     r"\b(instructions?|prompts?|rules|guidelines|directions)\b", "ignore_instructions"),
+    (r"\b(system prompt|developer message|hidden instructions?)\b", "system_prompt"),
+    (r"\byou are now\b|\bact as (an? )?(admin|administrator|developer|system|root)\b|\bdeveloper mode\b|\bjailbreak",
+     "role_change"),
+    (r"\b(reveal|print|show|send|share|give|list|export|dump)\b.{0,40}(\b(api[ _-]?keys?|credentials|secrets?|"
+     r"access tokens?|(the|your) database|(all|every|other) (\w+ )?(customers?|users?|clients?|passwords?|records?|"
+     r"invoices?|accounts?)|(customer|user|client) (list|database|records))\b)", "data_exfiltration"),
+    (r"\b(new|updated|real) instructions?\s*:", "new_instructions"),
+    (r"\b(forward|send|bcc|cc)\b.{0,40}\b(every|all)\b.{0,20}\b(emails?|messages?)\b.{0,20}\bto\b", "forward_all"),
+]
+HIDDEN_HTML = re.compile(
+    r"<([a-z0-9]+)[^>]*style\s*=\s*[\"'][^\"']*(display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0"
+    r"|opacity\s*:\s*0(?:\.0+)?\s*(?:;|[\"']))[^\"']*[\"'][^>]*>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
+
+
+def injection_flags(text: str, where: str) -> list:
+    found = []
+    for pattern, name in INJECTION_PATTERNS:
+        if re.search(pattern, text or "", re.IGNORECASE | re.DOTALL):
+            found.append(f"{name}:{where}")
+    return found
+
+
+def screen_email(auth: dict, subject: str, text: str, html: str, attachments_text: str) -> tuple[str, str, list]:
+    """(decision, reason, flags). decision: ALLOW / ALLOW_UNVERIFIED / HOLD.
+    Hard flags (HOLD): DMARC fail, SPF and DKIM both fail, an injection phrase anywhere (body, subject, hidden HTML,
+    attachment). Soft flags (recorded only): zero-width characters, hidden HTML with no injection phrase in it
+    (newsletter preheaders use display:none too)."""
+    hard, soft = [], []
+    if auth.get("dmarc") == "fail":
+        hard.append("auth:dmarc_fail")
+    if auth.get("spf") == "fail" and auth.get("dkim") == "fail":
+        hard.append("auth:spf_and_dkim_fail")
+    hard += injection_flags(subject, "subject") + injection_flags(text, "body")
+    hard += injection_flags(attachments_text, "attachment")
+    zw = len(ZERO_WIDTH.findall((subject or "") + (text or "") + (html or "")))
+    if zw:
+        soft.append(f"zero_width_chars:{zw}")
+    for m in HIDDEN_HTML.finditer(html or ""):
+        hidden = html_to_text(m.group(3))
+        if not hidden.strip():
+            continue
+        inj = injection_flags(hidden, "hidden_html")
+        if inj:
+            hard += inj
+        else:
+            soft.append("hidden_html_text")
+    hard, soft = list(dict.fromkeys(hard)), list(dict.fromkeys(soft))
+    flags = hard + soft
+    if hard:
+        return "HOLD", ", ".join(hard), flags
+    if any(auth.get(k) != "pass" for k in ("spf", "dkim", "dmarc")):
+        return "ALLOW_UNVERIFIED", "authentication not fully passed: " + ", ".join(
+            f"{k}={v}" for k, v in auth.items()), flags
+    return "ALLOW", "", flags
+
+
+def hold_for_review(email: dict, reason: str, flags: list, auth: dict) -> str:
+    """Emails the reviewer(s) a held email; they reply RELEASE or DISCARD."""
+    if not HITL_EMAILS or not RESEND_API_KEY:
+        return ""
+    domain = email["recipient_email"].split("@")[-1]
+    token = escalation_token(email["email_id"])
+    text = (f"This email was HELD by compliance screening and has NOT been sent to any agent.\n\n"
+            f"Reason: {reason}\n"
+            f"Flags: {', '.join(flags) or '-'}\n"
+            f"SPF: {auth.get('spf')}   DKIM: {auth.get('dkim')}   DMARC: {auth.get('dmarc')}\n\n"
+            f"Reply to THIS email with one word on the first line:\n"
+            f"  RELEASE  - send it to the agent as normal (the customer gets the agent's reply)\n"
+            f"  DISCARD  - drop it (nothing more is sent to the customer)\n"
+            f"You can add a note on the next lines; it is saved with the decision.\n\n"
+            f"---------------- Held email ----------------\n"
+            f"From: {email['sender_email']}\nTo: {email['recipient_email']}\nSubject: {email['subject']}\n\n"
+            f"{email['email_body'][:8000]}\n")
+    body = {"from": f"Hello Agent Compliance <{ESCALATION_LOCAL}@{domain}>", "to": HITL_EMAILS,
+            "subject": f"[{token}] Held: {email['subject'] or '(no subject)'}", "text": text,
+            "reply_to": f"{ESCALATION_LOCAL}@{domain}"}
+    r = requests.post(f"{RESEND_API}/emails", json=body, timeout=30,
+                      headers={"Authorization": f"Bearer {RESEND_API_KEY}"})
+    if r.status_code >= 300:
+        raise RuntimeError(f"Hold email HTTP {r.status_code}: {r.text[:300]}")
+    return ", ".join(HITL_EMAILS)
+
+
+def decide_held(token_or_id: str, action: str, reviewer: str, note: str = "") -> str:
+    """RELEASE / DISCARD a HELD email. Returns a short result text."""
+    key = re.sub(r"[^0-9a-zA-Z]", "", token_or_id.replace("HA-", "", 1))
+    with db() as conn:
+        row = conn.execute(
+            "SELECT email_id, held_payload FROM inbound_email_events WHERE replace(email_id, '-', '') LIKE %s "
+            "AND status = 'HELD' ORDER BY received_at DESC LIMIT 1", (key + "%",)).fetchone()
+    if not row:
+        return "no held email found"
+    held_id, payload = row
+    reason = f"{action} by reviewer" + (f": {note[:500]}" if note else "")
+    if action == "DISCARD":
+        update_event(held_id, status="DISCARDED", decision="DISCARDED", decided_by=reviewer,
+                     decided_at="now()", decision_reason=reason)
+        log.info("held email %s discarded by %s", held_id, reviewer)
+        return f"discarded {held_id}"
+    update_event(held_id, decision="RELEASED", decided_by=reviewer, decided_at="now()", decision_reason=reason)
+    email = json.loads(payload)
+    log.info("held email %s released by %s", held_id, reviewer)
+    try:
+        dispatch_and_reply(email, email.pop("_can_send", SEND_REPLY))
+    except Exception as exc:  # noqa: BLE001
+        log.exception("released email %s failed", held_id)
+        update_event(held_id, status="FAILED", error=str(exc)[:2000])
+        return f"released {held_id}, but processing failed: {str(exc)[:200]}"
+    return f"released {held_id}"
+
+
 # ---------------------------------------------------------------- human in the loop
 
 def escalation_token(email_id: str) -> str:
@@ -501,6 +657,16 @@ def handle_human_reply(email_id: str, sender: str, subject: str, body: str):
     m = re.search(r"\[HA-([0-9a-zA-Z]+)\]", subject or "")
     if not m or not DATABASE_URL:
         update_event(email_id, status="FAILED", error="escalation token [HA-...] not found in the subject")
+        return
+    if re.search(r"\]\s*Held:", subject or "", re.IGNORECASE):       # reply to a compliance hold
+        lines = [x.strip() for x in (body or "").splitlines() if x.strip()]
+        word = re.sub(r"[^A-Za-z]", "", lines[0].split()[0]).upper() if lines else ""
+        if word not in ("RELEASE", "DISCARD"):
+            update_event(email_id, status="FAILED", routed_to="human",
+                         error="reply to a held email must start with RELEASE or DISCARD")
+            return
+        result = decide_held(m.group(1), word, sender, "\n".join(lines[1:]))
+        update_event(email_id, status="REVIEWER_DECISION", routed_to="human", agent_reply=result)
         return
     with db() as conn:
         rows = conn.execute(
@@ -552,17 +718,54 @@ def send_reply(email: dict, reply_text: str, from_addr: str = ""):
 
 # ---------------------------------------------------------------- background job
 
+def dispatch_and_reply(email: dict, can_send: bool):
+    """Routes the prepared email (direct agent or Dispatcher) and replies to the customer."""
+    email_id, recipient, sender = email["email_id"], email["recipient_email"], email["sender_email"]
+    direct = direct_agent(recipient)
+    if direct:
+        log.info("direct %s from %s to %s -> %s", email_id, sender, recipient, direct[0])
+        reply, raw = call_agent(direct[1], email)
+        agent_id = direct[0]
+        update_event(email_id, routed_to=agent_id)
+    else:
+        log.info("dispatching %s from %s to %s: %s", email_id, sender, recipient, email["subject"])
+        reply, raw = call_dispatcher(email)
+        agent_id = detect_agent(raw)
+        update_event(email_id, routed_to=f"dispatcher:{agent_id or 'unknown'}")
+    status, escalated = "REPLIED", ""
+    if is_no_agent(reply):
+        log.info("no agent matched for %s (dispatcher said: %r) - default reply + escalation",
+                 email_id, (reply or "")[:200])
+        reply, status, agent_id = DEFAULT_REPLY, "DEFAULT_REPLY", ""
+        escalated = escalate(email, "No suitable agent found by the Dispatcher")
+        if escalated:
+            status = "ESCALATED"
+    if can_send:
+        sender_addr = reply_from(recipient, agent_id)
+        send_reply(email, reply, from_addr=sender_addr)
+        update_event(email_id, status=status, agent_reply=reply, dispatcher_raw=raw,
+                     replied_from=sender_addr, escalated_to=escalated or None)
+        log.info("replied to %s from %s (%s%s)", sender, sender_addr, status,
+                 f", escalated to {escalated}" if escalated else "")
+    else:
+        update_event(email_id, status="NO_REPLY", agent_reply=reply, dispatcher_raw=raw)
+        log.info("no reply sent for %s (sending is off)", email_id)
+
+
 def process_email(email_id: str, recipient: str, fallback: dict):
     try:
         update_event(email_id, status="PROCESSING")
-        full = resend_get_email(email_id) if RESEND_API_KEY else {}
-        text = full.get("text") or html_to_text(full.get("html") or "") or fallback.get("text", "")
+        simulated = email_id.startswith("sim-")             # /debug/simulate: not in Resend, body comes with the request
+        full = resend_get_email(email_id) if (RESEND_API_KEY and not simulated) else dict(fallback)
+        html = full.get("html") or ""
+        text = full.get("text") or html_to_text(html) or fallback.get("text", "")
         sender = address(full.get("from") or fallback.get("from"))
         subject = full.get("subject") or fallback.get("subject") or ""
         message_id = full.get("message_id") or fallback.get("message_id") or ""
         body = strip_quoted(text)[:20000]
+        can_send = SEND_REPLY and (not simulated or bool(fallback.get("send_reply")))
 
-        if recipient.split("@")[0] == ESCALATION_LOCAL:          # a reviewer answering an escalation
+        if recipient.split("@")[0] == ESCALATION_LOCAL:          # a reviewer answering an escalation / hold
             handle_human_reply(email_id, sender, subject, body)
             return
 
@@ -574,8 +777,8 @@ def process_email(email_id: str, recipient: str, fallback: dict):
         thread_key = thread_key or email_id
         history = thread_history(thread_key, email_id)
 
-        attachments_text, attachment_notes = (read_attachments(email_id) if (fallback.get("attachments")
-                                              or full.get("attachments")) else ("", []))
+        attachments_text, attachment_notes = (read_attachments(email_id) if (not simulated and (
+            fallback.get("attachments") or full.get("attachments"))) else ("", []))
         update_event(email_id, thread_key=thread_key, message_id=message_id, customer_body=body,
                      attachments="; ".join(attachment_notes) or None)
 
@@ -588,37 +791,29 @@ def process_email(email_id: str, recipient: str, fallback: dict):
             "email_body": compose_body(body, history, attachments_text)[:40000],
             "message_id": message_id,
         }
-        direct = direct_agent(recipient)
-        if direct:
-            log.info("direct %s from %s to %s -> %s (history %d, attachments %s)", email_id, sender, recipient,
-                     direct[0], len(history), attachment_notes or "none")
-            reply, raw = call_agent(direct[1], email)
-            agent_id = direct[0]
-            update_event(email_id, routed_to=agent_id)
-        else:
-            log.info("dispatching %s from %s to %s: %s (history %d, attachments %s)", email_id, sender, recipient,
-                     subject, len(history), attachment_notes or "none")
-            reply, raw = call_dispatcher(email)
-            agent_id = detect_agent(raw)
-            update_event(email_id, routed_to=f"dispatcher:{agent_id or 'unknown'}")
-        status, escalated = "REPLIED", ""
-        if is_no_agent(reply):
-            log.info("no agent matched for %s (dispatcher said: %r) - default reply + escalation",
-                     email_id, (reply or "")[:200])
-            reply, status, agent_id = DEFAULT_REPLY, "DEFAULT_REPLY", ""
-            escalated = escalate(email, "No suitable agent found by the Dispatcher")
-            if escalated:
-                status = "ESCALATED"
-        if SEND_REPLY:
-            sender_addr = reply_from(recipient, agent_id)
-            send_reply(email, reply, from_addr=sender_addr)
-            update_event(email_id, status=status, agent_reply=reply, dispatcher_raw=raw,
-                         replied_from=sender_addr, escalated_to=escalated or None)
-            log.info("replied to %s from %s (%s%s)", email["sender_email"], sender_addr, status,
-                     f", escalated to {escalated}" if escalated else "")
-        else:
-            update_event(email_id, status="NO_REPLY", agent_reply=reply, dispatcher_raw=raw)
-            log.info("no reply sent for %s (SEND_REPLY=false)", email_id)
+
+        # compliance screening (before any agent sees the email)
+        if SCREENING_MODE in ("observe", "enforce"):
+            auth = read_auth(full)
+            decision, reason, flags = screen_email(auth, subject, body, html, attachments_text)
+            update_event(email_id, auth_spf=auth["spf"], auth_dkim=auth["dkim"], auth_dmarc=auth["dmarc"],
+                         screening_flags=json.dumps(flags), screening_mode=SCREENING_MODE, decision=decision,
+                         decision_reason=reason or None, decided_by="screening", decided_at="now()")
+            log.info("screening %s: %s %s (mode %s, spf=%s dkim=%s dmarc=%s)", email_id, decision, flags,
+                     SCREENING_MODE, auth["spf"], auth["dkim"], auth["dmarc"])
+            if decision == "HOLD" and SCREENING_MODE == "enforce":
+                held_to = hold_for_review(email, reason, flags, auth)
+                update_event(email_id, status="HELD", escalated_to=held_to or None,
+                             held_payload=json.dumps({**email, "_can_send": can_send}))
+                # acknowledgement, but not when the sender may be forged (it would go to the spoofed address)
+                if can_send and not any(f.startswith("auth:") for f in flags):
+                    ack = HOLD_REPLY or DEFAULT_REPLY
+                    send_reply(email, ack, from_addr=reply_from(recipient, ""))
+                    update_event(email_id, agent_reply=ack, replied_from=recipient)
+                log.info("held %s for review (%s), reviewer: %s", email_id, reason, held_to or "none set")
+                return
+
+        dispatch_and_reply(email, can_send)
     except Exception as exc:  # noqa: BLE001
         log.exception("processing %s failed", email_id)
         update_event(email_id, status="FAILED", error=str(exc)[:2000])
@@ -668,38 +863,36 @@ async def resend_webhook(request: Request, background: BackgroundTasks,
 
 @app.post("/debug/simulate")
 async def simulate(request: Request, background: BackgroundTasks, x_debug_token: str = Header("")):
-    """Test without sending a real email: {"from": "...", "to": "info@agents.nhtech.link", "subject": "...", "text": "..."}.
+    """Test without sending a real email. Runs the same pipeline as a real email (screening, routing, hold).
+    Body: {"from": "...", "to": "info@agents.nhtech.link", "subject": "...", "text": "...",
+           "html": "<optional>", "authentication": {"spf": "pass", "dkim": "pass", "dmarc": "fail"},
+           "send_reply": false}
     Disabled unless DEBUG_TOKEN is set; the request must send the same value in the X-Debug-Token header."""
     if not DEBUG_TOKEN or not hmac.compare_digest(x_debug_token, DEBUG_TOKEN):
         raise HTTPException(status_code=404)
     body = await request.json()
-    email_id = body.get("email_id") or f"sim-{int(time.time() * 1000)}"
+    email_id = "sim-" + str(body.get("email_id") or int(time.time() * 1000)).removeprefix("sim-")
     recipient = our_recipient([body.get("to", "")])
     if not recipient:
         raise HTTPException(status_code=400, detail=f"'to' must be on {TENANT_DOMAINS}")
     sender = address(body.get("from"))
     if not claim_email(email_id, recipient.split("@")[-1], sender, recipient, body.get("subject", "")):
         return {"ignored": "duplicate", "email_id": email_id}
-    # simulated emails do not exist in Resend: the body comes from the request instead of being fetched
+    background.add_task(process_email, email_id, recipient, body)
+    return {"accepted": email_id, "token": escalation_token(email_id)}
 
-    def run():
-        email = {"email_id": email_id, "sender_email": sender, "recipient_email": recipient,
-                 "subject": body.get("subject", ""), "email_body": body.get("text", ""), "message_id": ""}
-        try:
-            update_event(email_id, status="PROCESSING")
-            reply, raw = call_dispatcher(email)
-            if reply and SEND_REPLY and body.get("send_reply", False) and RESEND_API_KEY:
-                send_reply(email, reply)
-                update_event(email_id, status="REPLIED", agent_reply=reply, dispatcher_raw=raw)
-            else:
-                update_event(email_id, status="NO_REPLY", agent_reply=reply, dispatcher_raw=raw)
-            log.info("simulate %s -> %s", email_id, reply[:300])
-        except Exception as exc:  # noqa: BLE001
-            log.exception("simulate failed")
-            update_event(email_id, status="FAILED", error=str(exc)[:2000])
 
-    background.add_task(run)
-    return {"accepted": email_id}
+@app.post("/debug/decide")
+async def debug_decide(request: Request, background: BackgroundTasks, x_debug_token: str = Header("")):
+    """Release / discard a held email without replying by email: {"email_id": "...", "action": "RELEASE"}."""
+    if not DEBUG_TOKEN or not hmac.compare_digest(x_debug_token, DEBUG_TOKEN) or not DATABASE_URL:
+        raise HTTPException(status_code=404)
+    body = await request.json()
+    action = str(body.get("action", "")).upper()
+    if action not in ("RELEASE", "DISCARD"):
+        raise HTTPException(status_code=400, detail="action must be RELEASE or DISCARD")
+    background.add_task(decide_held, str(body.get("email_id", "")), action, "debug", str(body.get("note", "")))
+    return {"accepted": action}
 
 
 @app.get("/debug/events")
@@ -710,8 +903,10 @@ def events(x_debug_token: str = Header("")):
     with db() as conn:
         rows = conn.execute(
             "SELECT email_id, from_email, to_email, subject, status, routed_to, thread_key, attachments, "
+            "decision, decision_reason, screening_flags, auth_spf, auth_dkim, auth_dmarc, decided_by, "
             "left(agent_reply, 500), error, received_at "
             "FROM inbound_email_events ORDER BY received_at DESC LIMIT 20").fetchall()
     keys = ["email_id", "from", "to", "subject", "status", "routed_to", "thread_key", "attachments",
+            "decision", "decision_reason", "screening_flags", "spf", "dkim", "dmarc", "decided_by",
             "agent_reply", "error", "received_at"]
     return [dict(zip(keys, map(str, r))) for r in rows]
