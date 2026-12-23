@@ -90,6 +90,12 @@ DEFAULT_REPLY = env("DEFAULT_REPLY", (
 SCREENING_MODE = env("SCREENING_MODE", "enforce").lower()
 HOLD_REPLY = env("HOLD_REPLY", "").replace("\\n", "\n")      # acknowledgement for held emails; empty = DEFAULT_REPLY
 
+# sent when a reviewer RELEASEs a held email and no agent can answer it (no second human step)
+NO_ANSWER_REPLY = env("NO_ANSWER_REPLY", (
+    "Thank you for your email. We are not able to help with this request by email.\n\n"
+    "If you have any other question, just reply to this email.\n\nRegards,\nNHTech Team"
+)).replace("\\n", "\n")
+
 app = FastAPI(title="Hello Agent domain gateway")
 
 
@@ -615,7 +621,8 @@ def decide_held(token_or_id: str, action: str, reviewer: str, note: str = "") ->
     email = json.loads(payload)
     log.info("held email %s released by %s", held_id, reviewer)
     try:
-        dispatch_and_reply(email, email.pop("_can_send", SEND_REPLY), cc=[reviewer] if "@" in reviewer else None)
+        dispatch_and_reply(email, email.pop("_can_send", SEND_REPLY), cc=[reviewer] if "@" in reviewer else None,
+                           released=True)
     except Exception as exc:  # noqa: BLE001
         log.exception("released email %s failed", held_id)
         update_event(held_id, status="FAILED", error=str(exc)[:2000])
@@ -743,7 +750,7 @@ def send_reply(email: dict, reply_text: str, from_addr: str = "", cc=None, reply
 
 # ---------------------------------------------------------------- background job
 
-def dispatch_and_reply(email: dict, can_send: bool, cc=None):
+def dispatch_and_reply(email: dict, can_send: bool, cc=None, released: bool = False):
     """Routes the prepared email (direct agent or Dispatcher) and replies to the customer.
     cc: people shown in CC of the reply (the reviewer who released a held email)."""
     email_id, recipient, sender = email["email_id"], email["recipient_email"], email["sender_email"]
@@ -759,7 +766,11 @@ def dispatch_and_reply(email: dict, can_send: bool, cc=None):
         agent_id = detect_agent(raw)
         update_event(email_id, routed_to=f"dispatcher:{agent_id or 'unknown'}")
     status, escalated = "REPLIED", ""
-    if is_no_agent(reply):
+    if is_no_agent(reply) and released:
+        # a reviewer already looked at this email: answer politely, no second human step
+        log.info("released %s but no agent matched - sending the no-answer reply", email_id)
+        reply, status, agent_id, cc = NO_ANSWER_REPLY, "NO_ANSWER", "", None
+    elif is_no_agent(reply):
         log.info("no agent matched for %s (dispatcher said: %r) - default reply + escalation",
                  email_id, (reply or "")[:200])
         reply, status, agent_id = DEFAULT_REPLY, "DEFAULT_REPLY", ""
@@ -767,8 +778,9 @@ def dispatch_and_reply(email: dict, can_send: bool, cc=None):
             # human in the loop: ONE email - the acknowledgement, with the reviewer(s) in CC and the customer's
             # message quoted. The reviewer answers with "Reply all", so the customer gets it from the reviewer.
             names = ", ".join(REVIEWER_NAMES.get(e, e) for e in HITL_EMAILS)
-            reply = (f"{DEFAULT_REPLY}\n\n{names} from our team is copied on this email and will reply to you here.\n\n"
-                     f"---------- Your message ----------\n{email.get('customer_body') or email['email_body']}")
+            quoted = f"---------- Your message ----------\n{email.get('customer_body') or email['email_body']}"
+            reply = (f"{DEFAULT_REPLY}\n\n{names} from our team is copied on this email and will reply to you "
+                     f"here.\n\n{quoted}")
             escalated, status = ", ".join(HITL_EMAILS), "ESCALATED"
     if can_send:
         sender_addr = reply_from(recipient, agent_id)
