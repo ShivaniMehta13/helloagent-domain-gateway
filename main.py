@@ -82,8 +82,9 @@ DEFAULT_REPLY = env("DEFAULT_REPLY", (
     "Someone from the right team will get back to you shortly.\n\nRegards,\nNHTech Team"
 )).replace("\\n", "\n")
 
-# Compliance screening: off | observe (record only, nothing is held) | enforce (risky emails are held)
-SCREENING_MODE = env("SCREENING_MODE", "observe").lower()
+# Compliance screening: enforce (default: risky emails are held, unverified ones are only recorded)
+# | observe (record only, nothing is held) | off
+SCREENING_MODE = env("SCREENING_MODE", "enforce").lower()
 HOLD_REPLY = env("HOLD_REPLY", "").replace("\\n", "\n")      # acknowledgement for held emails; empty = DEFAULT_REPLY
 
 app = FastAPI(title="Hello Agent domain gateway")
@@ -611,7 +612,7 @@ def decide_held(token_or_id: str, action: str, reviewer: str, note: str = "") ->
     email = json.loads(payload)
     log.info("held email %s released by %s", held_id, reviewer)
     try:
-        dispatch_and_reply(email, email.pop("_can_send", SEND_REPLY))
+        dispatch_and_reply(email, email.pop("_can_send", SEND_REPLY), cc=[reviewer] if "@" in reviewer else None)
     except Exception as exc:  # noqa: BLE001
         log.exception("released email %s failed", held_id)
         update_event(held_id, status="FAILED", error=str(exc)[:2000])
@@ -648,7 +649,7 @@ def escalate(email: dict, reason: str) -> str:
     return ", ".join(HITL_EMAILS)
 
 
-def handle_human_reply(email_id: str, sender: str, subject: str, body: str):
+def handle_human_reply(email_id: str, sender: str, subject: str, body: str, sender_name: str = ""):
     """A reviewer answered an escalation: send their text to the customer in the original thread."""
     if sender not in HITL_EMAILS:
         update_event(email_id, status="IGNORED", error=f"{sender} is not in HITL_EMAILS")
@@ -681,12 +682,28 @@ def handle_human_reply(email_id: str, sender: str, subject: str, body: str):
     if not answer:
         update_event(email_id, status="FAILED", error="empty reviewer reply")
         return
+    word = re.sub(r"[^A-Za-z]", "", answer.split()[0]).upper()
+    if word in ("DISCARD", "RELEASE") and len(answer.split()) <= 3:
+        # a hold keyword on a "Needs reply" escalation: never send the keyword to the customer
+        if word == "DISCARD":
+            update_event(orig_id, status="DISCARDED", decision="DISCARDED", decided_by=sender,
+                         decided_at="now()", decision_reason="DISCARD by reviewer (escalation closed, no reply)")
+            update_event(email_id, status="REVIEWER_DECISION", routed_to="human", agent_reply=f"discarded {orig_id}")
+        else:
+            update_event(email_id, status="FAILED", routed_to="human",
+                         error="RELEASE works only on 'Held' emails; reply with the answer text for this escalation")
+        log.info("reviewer %s replied %s to escalation %s - nothing sent to the customer", sender, word, orig_id)
+        return
+    # Resend can only send from our verified domain, so the reply goes from the address the customer wrote to,
+    # under the reviewer's name, with the reviewer in CC and as Reply-To (the customer's reply reaches them).
+    display = (sender_name or sender.split("@")[0]).replace('"', "").replace("<", "").replace(">", "")
     send_reply({"subject": orig_subject, "message_id": orig_mid, "sender_email": customer,
-                "recipient_email": to_addr}, answer, from_addr=f"NHTech Team <{to_addr}>")
+                "recipient_email": to_addr}, answer, from_addr=f'"{display} via NHTech" <{to_addr}>',
+               cc=[sender], reply_to=[sender])
     # the human answer becomes part of the customer's thread history
     update_event(orig_id, status="HUMAN_REPLIED", human_reply=answer, agent_reply=answer)
     update_event(email_id, status="REVIEWER_REPLY", routed_to="human", thread_key=thread_key,
-                 replied_from=to_addr)
+                 replied_from=f"{to_addr} (as {sender})")
     log.info("sent the reviewer's reply for %s to %s", orig_id, customer)
 
 
@@ -696,7 +713,7 @@ def is_no_agent(reply: str) -> bool:
     return not text or any(p in text for p in NO_AGENT_PATTERNS)
 
 
-def send_reply(email: dict, reply_text: str, from_addr: str = ""):
+def send_reply(email: dict, reply_text: str, from_addr: str = "", cc=None, reply_to=None):
     subject = email["subject"] or "(no subject)"
     if not subject.lower().startswith("re:"):
         subject = "Re: " + subject
@@ -710,6 +727,11 @@ def send_reply(email: dict, reply_text: str, from_addr: str = ""):
         "text": reply_text,
         "headers": headers,
     }
+    cc = [c for c in (cc or []) if c and c.lower() != email["sender_email"].lower()]
+    if cc:
+        body["cc"] = cc                       # the person who will follow up / who replied, visible to the customer
+    if reply_to:
+        body["reply_to"] = reply_to
     r = requests.post(f"{RESEND_API}/emails", json=body, timeout=30,
                       headers={"Authorization": f"Bearer {RESEND_API_KEY}"})
     if r.status_code >= 300:
@@ -718,8 +740,9 @@ def send_reply(email: dict, reply_text: str, from_addr: str = ""):
 
 # ---------------------------------------------------------------- background job
 
-def dispatch_and_reply(email: dict, can_send: bool):
-    """Routes the prepared email (direct agent or Dispatcher) and replies to the customer."""
+def dispatch_and_reply(email: dict, can_send: bool, cc=None):
+    """Routes the prepared email (direct agent or Dispatcher) and replies to the customer.
+    cc: people shown in CC of the reply (the reviewer who released a held email)."""
     email_id, recipient, sender = email["email_id"], email["recipient_email"], email["sender_email"]
     direct = direct_agent(recipient)
     if direct:
@@ -742,7 +765,9 @@ def dispatch_and_reply(email: dict, can_send: bool):
             status = "ESCALATED"
     if can_send:
         sender_addr = reply_from(recipient, agent_id)
-        send_reply(email, reply, from_addr=sender_addr)
+        # escalated: the acknowledgement shows in CC the reviewer(s) who will reply
+        reply_cc = HITL_EMAILS if escalated else (cc or [])
+        send_reply(email, reply, from_addr=sender_addr, cc=reply_cc)
         update_event(email_id, status=status, agent_reply=reply, dispatcher_raw=raw,
                      replied_from=sender_addr, escalated_to=escalated or None)
         log.info("replied to %s from %s (%s%s)", sender, sender_addr, status,
@@ -766,7 +791,11 @@ def process_email(email_id: str, recipient: str, fallback: dict):
         can_send = SEND_REPLY and (not simulated or bool(fallback.get("send_reply")))
 
         if recipient.split("@")[0] == ESCALATION_LOCAL:          # a reviewer answering an escalation / hold
-            handle_human_reply(email_id, sender, subject, body)
+            raw_from = str(full.get("from") or fallback.get("from") or "")
+            sender_name = re.sub(r"<[^>]*>", "", raw_from).strip().strip('"').strip()
+            if "@" in sender_name:
+                sender_name = ""
+            handle_human_reply(email_id, sender, subject, body, sender_name)
             return
 
         # thread: References header first, else same sender + subject
@@ -808,7 +837,7 @@ def process_email(email_id: str, recipient: str, fallback: dict):
                 # acknowledgement, but not when the sender may be forged (it would go to the spoofed address)
                 if can_send and not any(f.startswith("auth:") for f in flags):
                     ack = HOLD_REPLY or DEFAULT_REPLY
-                    send_reply(email, ack, from_addr=reply_from(recipient, ""))
+                    send_reply(email, ack, from_addr=reply_from(recipient, ""), cc=HITL_EMAILS)
                     update_event(email_id, agent_reply=ack, replied_from=recipient)
                 log.info("held %s for review (%s), reviewer: %s", email_id, reason, held_to or "none set")
                 return
