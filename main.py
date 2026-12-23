@@ -73,6 +73,9 @@ ADDRESS_ROUTES = {k.strip().lower(): v.strip() for k, v in
 AGENT_ADDRESSES = {agent: local for local, agent in ADDRESS_ROUTES.items()}
 # Human in the loop: who reviews emails no agent can handle, and the address escalations are sent from
 HITL_EMAILS = [e.strip().lower() for e in env("HITL_EMAILS").split(",") if e.strip()]
+# optional display names for reviewers: "shivanim1304@gmail.com=Shivani Mehta,aditi.jha@nighthack.in=Aditi Jha"
+REVIEWER_NAMES = {k.strip().lower(): v.strip() for k, v in
+                  (pair.split("=", 1) for pair in env("REVIEWER_NAMES").split(",") if "=" in pair)}
 ESCALATION_LOCAL = env("ESCALATION_LOCAL", "escalations").lower()
 HISTORY_MESSAGES = int(env("HISTORY_MESSAGES", "5"))          # earlier emails of the thread given to the agent
 MAX_ATTACHMENT_MB = float(env("MAX_ATTACHMENT_MB", "10"))
@@ -760,9 +763,13 @@ def dispatch_and_reply(email: dict, can_send: bool, cc=None):
         log.info("no agent matched for %s (dispatcher said: %r) - default reply + escalation",
                  email_id, (reply or "")[:200])
         reply, status, agent_id = DEFAULT_REPLY, "DEFAULT_REPLY", ""
-        escalated = escalate(email, "No suitable agent found by the Dispatcher")
-        if escalated:
-            status = "ESCALATED"
+        if HITL_EMAILS:
+            # human in the loop: ONE email - the acknowledgement, with the reviewer(s) in CC and the customer's
+            # message quoted. The reviewer answers with "Reply all", so the customer gets it from the reviewer.
+            names = ", ".join(REVIEWER_NAMES.get(e, e) for e in HITL_EMAILS)
+            reply = (f"{DEFAULT_REPLY}\n\n{names} from our team is copied on this email and will reply to you here.\n\n"
+                     f"---------- Your message ----------\n{email.get('customer_body') or email['email_body']}")
+            escalated, status = ", ".join(HITL_EMAILS), "ESCALATED"
     if can_send:
         sender_addr = reply_from(recipient, agent_id)
         # escalated: the acknowledgement shows in CC the reviewer(s) who will reply
@@ -775,6 +782,60 @@ def dispatch_and_reply(email: dict, can_send: bool, cc=None):
     else:
         update_event(email_id, status="NO_REPLY", agent_reply=reply, dispatcher_raw=raw)
         log.info("no reply sent for %s (sending is off)", email_id)
+
+
+def reviewer_reply_in_thread(email_id, full, message_id, sender, subject, body, to_cc, sender_name):
+    """Reviewer replied on an acknowledgement. Reply all (customer in To/CC): the customer already has it from the
+    reviewer's own address, so only record it. Reply (to our address only): send it on to the customer."""
+    if not DATABASE_URL:
+        return
+    thread_key = thread_key_for(full, message_id) if (message_id or full.get("headers")) else ""
+    with db() as conn:
+        row = None
+        if thread_key:
+            row = conn.execute(
+                "SELECT email_id, from_email, to_email, subject, message_id, thread_key FROM inbound_email_events "
+                "WHERE thread_key = %s AND status IN ('ESCALATED', 'HUMAN_REPLIED') "
+                "ORDER BY received_at DESC LIMIT 1", (thread_key,)).fetchone()
+        if not row:                                     # no References header: same subject in 14 days
+            for r in conn.execute(
+                    "SELECT email_id, from_email, to_email, subject, message_id, thread_key FROM inbound_email_events "
+                    "WHERE status IN ('ESCALATED', 'HUMAN_REPLIED') AND received_at > now() - interval '14 days' "
+                    "ORDER BY received_at DESC").fetchall():
+                if norm_subject(r[3]) == norm_subject(subject):
+                    row = r
+                    break
+    if not row or not body.strip():
+        update_event(email_id, status="IGNORED", routed_to="human",
+                     error="reviewer email to an agent address with no escalated email in the thread")
+        log.info("ignored %s: reviewer %s, no escalated email found", email_id, sender)
+        return
+    orig_id, customer, to_addr, orig_subject, orig_mid, orig_thread = row
+    answer = body.strip()
+    if customer in to_cc:
+        replied_from = sender                            # Reply all: Gmail already delivered it from the reviewer
+    else:
+        display = (sender_name or sender.split("@")[0]).replace('"', "").replace("<", "").replace(">", "")
+        send_reply({"subject": orig_subject, "message_id": orig_mid, "sender_email": customer,
+                    "recipient_email": to_addr}, answer, from_addr=f'"{display} via NHTech" <{to_addr}>',
+                   cc=[sender], reply_to=[sender])
+        replied_from = f"{to_addr} (as {sender})"
+    update_event(orig_id, status="HUMAN_REPLIED", human_reply=answer, agent_reply=answer,
+                 decided_by=sender, decided_at="now()")
+    update_event(email_id, status="REVIEWER_REPLY", routed_to="human", thread_key=orig_thread,
+                 replied_from=replied_from)
+    log.info("reviewer %s replied to %s's email %s (%s)", sender, customer, orig_id, replied_from)
+
+
+def reviewer_name(full: dict, fallback: dict, sender: str) -> str:
+    """Reviewer's display name: REVIEWER_NAMES, else the name in the From header, else ''."""
+    if REVIEWER_NAMES.get(sender):
+        return REVIEWER_NAMES[sender]
+    for raw in (header(full.get("headers"), "from"), full.get("from"), fallback.get("from")):
+        name = re.sub(r"<[^>]*>", "", str(raw or "")).strip().strip('"').strip()
+        if name and "@" not in name:
+            return name
+    return ""
 
 
 def process_email(email_id: str, recipient: str, fallback: dict):
@@ -791,15 +852,26 @@ def process_email(email_id: str, recipient: str, fallback: dict):
         can_send = SEND_REPLY and (not simulated or bool(fallback.get("send_reply")))
 
         if recipient.split("@")[0] == ESCALATION_LOCAL:          # a reviewer answering an escalation / hold
-            raw_from = str(full.get("from") or fallback.get("from") or "")
-            sender_name = re.sub(r"<[^>]*>", "", raw_from).strip().strip('"').strip()
-            if "@" in sender_name:
-                sender_name = ""
-            handle_human_reply(email_id, sender, subject, body, sender_name)
+            handle_human_reply(email_id, sender, subject, body, reviewer_name(full, fallback, sender))
+            return
+
+        to_cc = {address(a) for a in list(full.get("to") or fallback.get("to") or [])
+                 + list(full.get("cc") or fallback.get("cc") or [])}
+
+        if sender in HITL_EMAILS:
+            # a reviewer answering on the acknowledgement they were CC'd on (never treated as a customer email)
+            reviewer_reply_in_thread(email_id, full, message_id, sender, subject, body, to_cc,
+                                     reviewer_name(full, fallback, sender))
             return
 
         # thread: References header first, else same sender + subject
         thread_key = thread_key_for(full, message_id) if (message_id or full.get("headers")) else ""
+        if to_cc & set(HITL_EMAILS):
+            # the customer is writing to a reviewer too (a human is handling this thread): record, no agent reply
+            update_event(email_id, status="HUMAN_THREAD", routed_to="human", thread_key=thread_key or None,
+                         message_id=message_id, customer_body=body)
+            log.info("%s: customer follow-up with reviewer in to/cc - left to the human", email_id)
+            return
         if (not thread_key or thread_key == message_id) and norm_subject(subject) != (subject or "").strip().lower():
             # a reply ("Re: ...") without References headers: find the thread by sender + subject
             thread_key = thread_by_subject(sender, subject, email_id) or thread_key
@@ -818,6 +890,7 @@ def process_email(email_id: str, recipient: str, fallback: dict):
             "recipient_email": recipient,
             "subject": subject,
             "email_body": compose_body(body, history, attachments_text)[:40000],
+            "customer_body": body,
             "message_id": message_id,
         }
 
@@ -837,7 +910,7 @@ def process_email(email_id: str, recipient: str, fallback: dict):
                 # acknowledgement, but not when the sender may be forged (it would go to the spoofed address)
                 if can_send and not any(f.startswith("auth:") for f in flags):
                     ack = HOLD_REPLY or DEFAULT_REPLY
-                    send_reply(email, ack, from_addr=reply_from(recipient, ""), cc=HITL_EMAILS)
+                    send_reply(email, ack, from_addr=reply_from(recipient, ""))
                     update_event(email_id, agent_reply=ack, replied_from=recipient)
                 log.info("held %s for review (%s), reviewer: %s", email_id, reason, held_to or "none set")
                 return
